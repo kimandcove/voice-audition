@@ -1,0 +1,35 @@
+name: VoiceAudition
+options:
+  bundleIdPrefix: com.kimberly
+  deploymentTarget:
+    iOS: "18.0"
+packages:
+  FluidAudio:
+    url: https://github.com/FluidInference/FluidAudio.git
+    exactVersion: 0.18.8
+targets:
+  VoiceAudition:
+    type: application
+    platform: iOS
+    sources:
+      - VoiceAudition.swift
+    dependencies:
+      - package: FluidAudio
+        product: FluidAudio
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Voice Audition
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kimberly.voiceaudition
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"

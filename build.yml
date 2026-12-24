@@ -1,0 +1,55 @@
+name: Build IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make the Xcode project
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build the app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project VoiceAudition.xcodeproj \
+            -scheme VoiceAudition \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Show what went wrong
+        if: failure()
+        run: |
+          echo '## Copy everything below and send it to Juniper' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E 'error:' build.log | sort -u | head -40 >> "$GITHUB_STEP_SUMMARY" || true
+          tail -20 build.log >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pack the IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/VoiceAudition.app Payload/
+          zip -qry VoiceAudition.ipa Payload
+          ls -lh VoiceAudition.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceAudition-ipa
+          path: VoiceAudition.ipa
+          if-no-files-found: error
