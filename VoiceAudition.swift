@@ -11,6 +11,7 @@
 //   7. The screen
 
 import AVFoundation
+import CryptoKit
 import FluidAudio
 import Foundation
 import SwiftUI
@@ -240,12 +241,48 @@ struct AuditionError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// Where the voice models live, and a short fingerprint of exactly which ones were used.
+/// The model makers can update their files online, so the fingerprint is what makes two reports comparable.
+enum ModelFiles {
+    static func folder(_ engine: EngineKind) throws -> URL {
+        var url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("VoiceModels", isDirectory: true)
+            .appendingPathComponent(engine.rawValue, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+        return url
+    }
+
+    static func fingerprint(of folder: URL) -> String {
+        let all = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)
+        var files: [URL] = []
+        while let url = all?.nextObject() as? URL {
+            if url.lastPathComponent == "weight.bin" { files.append(url) }
+        }
+        files.sort { $0.path < $1.path }
+        guard !files.isEmpty else { return "no model files found" }
+        var hash = SHA256()
+        for url in files {
+            guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
+            while let chunk = try? handle.read(upToCount: 4_194_304), !chunk.isEmpty {
+                hash.update(data: chunk)
+            }
+            try? handle.close()
+        }
+        let short = hash.finalize().prefix(6).map { String(format: "%02x", $0) }.joined()
+        return "\(short) (\(files.count) weight files)"
+    }
+}
+
 final class PocketEngine: SpeechEngine {
     private var manager: PocketTtsManager?
     private(set) var detail = "not loaded"
 
     func prepare() async throws {
         guard manager == nil else { return }
+        let folder = try ModelFiles.folder(.pocket)
         // The graphics chip is off limits on purpose: iOS blocks it for apps in the background,
         // and it is the part with known trouble on iOS 27.
         let noGraphics = PocketTtsComputeUnits(
@@ -254,16 +291,16 @@ final class PocketEngine: SpeechEngine {
             flowDecoder: .cpuAndNeuralEngine,
             mimiDecoder: .cpuOnly)
         do {
-            let first = PocketTtsManager(placement: .ane, computeUnits: noGraphics)
+            let first = PocketTtsManager(directory: folder, placement: .ane, computeUnits: noGraphics)
             try await first.initialize()
             manager = first
-            detail = "FluidAudio 0.18.8, english_2026-10, Neural Engine models; text, speech and flow stages on Neural Engine or CPU, sound decoder on CPU, graphics chip not allowed for any stage"
+            detail = "FluidAudio 0.18.8, model english_2026-10, Neural Engine models; text, speech and flow stages on Neural Engine or CPU, sound decoder on CPU, graphics chip not allowed for any stage"
         } catch {
             try Task.checkCancellation()
-            let second = PocketTtsManager(placement: .gpu, computeUnits: noGraphics)
+            let second = PocketTtsManager(directory: folder, placement: .gpu, computeUnits: noGraphics)
             try await second.initialize()
             manager = second
-            detail = "FluidAudio 0.18.8, english_2026-10, standard models; Neural Engine or CPU, graphics chip not allowed for any stage (first choice failed: \(error.localizedDescription))"
+            detail = "FluidAudio 0.18.8, model english_2026-10, standard models; Neural Engine or CPU, graphics chip not allowed for any stage (first choice failed: \(error.localizedDescription))"
         }
     }
 
@@ -288,10 +325,12 @@ final class KokoroEngine: SpeechEngine {
 
     func prepare() async throws {
         guard manager == nil else { return }
-        let new = KokoroAneManager(variant: .english, defaultVoice: "am_michael", computeUnits: .aneTailCpu)
+        let new = KokoroAneManager(
+            variant: .english, defaultVoice: "am_michael", directory: try ModelFiles.folder(.kokoro),
+            computeUnits: .aneTailCpu)
         try await new.initialize()
         manager = new
-        detail = "FluidAudio 0.18.8, seven-stage version; Neural Engine or CPU, graphics chip not allowed for any stage"
+        detail = "FluidAudio 0.18.8, model Kokoro-82M v1.0, seven-stage version; Neural Engine or CPU, graphics chip not allowed for any stage"
     }
 
     func speak(_ text: String, voice: String) async throws -> SpokenPiece {
@@ -448,18 +487,28 @@ struct LongTest: Codable {
     var ending: String
 }
 
+/// Written down before a voice starts working and cleared when it ends normally.
+struct ActiveSession: Codable, Equatable {
+    var engine: String
+    var voice: String
+    var test: String
+    var plannedMinutes: Double?
+    var started: Date
+    var lastSeen: Date
+}
+
 struct Results: Codable {
     var ratings: [String: Rating] = [:]
     var timings: [Timing] = []
     var longTests: [LongTest] = []
-    var crashes: [String] = []
+    var interrupted: [ActiveSession] = []
     /// Which exact speech version and settings really loaded, kept for the report.
     var loaded: [String: String] = [:]
 }
 
 enum Store {
     private static let resultsKey = "results.v1"
-    private static let speakingKey = "speakingNow.v1"
+    private static let activeKey = "activeSession.v1"
 
     static func load() -> Results {
         guard let data = UserDefaults.standard.data(forKey: resultsKey),
@@ -473,11 +522,19 @@ enum Store {
         UserDefaults.standard.set(data, forKey: resultsKey)
     }
 
-    /// A note left on the phone while a voice is working. If the app closes by itself, the note
-    /// is still there next time, and the report can say which voice was running.
-    static var speakingNow: String? {
-        get { UserDefaults.standard.string(forKey: speakingKey) }
-        set { UserDefaults.standard.set(newValue, forKey: speakingKey) }
+    /// Still there when the app reopens only if the last session never got to finish.
+    static var active: ActiveSession? {
+        get {
+            UserDefaults.standard.data(forKey: activeKey)
+                .flatMap { try? JSONDecoder().decode(ActiveSession.self, from: $0) }
+        }
+        set {
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: activeKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: activeKey)
+            }
+        }
     }
 
     private static var clipFolder: URL {
@@ -540,14 +597,15 @@ final class Audition: ObservableObject {
 
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
-        if let note = Store.speakingNow {
-            results.crashes.append(note)
-            Store.speakingNow = nil
+        if let left = Store.active {
+            results.interrupted.append(left)
+            Store.active = nil
             if let last = results.longTests.indices.last, results.longTests[last].ending == "running" {
-                results.longTests[last].ending = "app closed during the test"
+                results.longTests[last].minutes = left.lastSeen.timeIntervalSince(left.started) / 60
+                results.longTests[last].ending = "interrupted"
             }
             Store.save(results)
-            problem = "The app closed while a voice was working. It's noted in your report."
+            problem = "Last time, the app closed before \(Self.name(left.voice)) was finished. It's in your report."
         }
         // A phone call, or earbuds connecting, can switch the sound off underneath us.
         NotificationCenter.default.addObserver(
@@ -629,7 +687,7 @@ final class Audition: ObservableObject {
         jobNumber += 1
         player.stop()
         if isLongTest { endLongTest("stopped by Kim") }
-        Store.speakingNow = nil
+        Store.active = nil
         isBusy = false
         isLongTest = false
         status = "Stopped"
@@ -665,7 +723,7 @@ final class Audition: ObservableObject {
 
     private func finish(_ message: String) {
         player.stop()
-        Store.speakingNow = nil
+        Store.active = nil
         isBusy = false
         status = message
         UIApplication.shared.isIdleTimerDisabled = false
@@ -690,13 +748,21 @@ final class Audition: ObservableObject {
         }
 
         guard let engine = engines[voice.engine] else { return }
-        Store.speakingNow = "\(voice.name) (\(voice.engine.title)), \(Self.stamp(Date()))"
+        if isLongTest {
+            Store.active?.lastSeen = Date()
+        } else {
+            Store.active = ActiveSession(
+                engine: voice.engine.title, voice: voice.id, test: "\(passage.title), \(sound.rawValue.lowercased())",
+                plannedMinutes: nil, started: Date(), lastSeen: Date())
+        }
         if loadSeconds[voice.engine] == nil {
             status = "Getting the voice ready. The first time can take several minutes, so keep the app open."
             let began = Date()
             try await engine.prepare()
             loadSeconds[voice.engine] = Date().timeIntervalSince(began)
-            results.loaded[voice.engine.rawValue] = engine.detail
+            let folder = try ModelFiles.folder(voice.engine)
+            let print = await Task.detached { ModelFiles.fingerprint(of: folder) }.value
+            results.loaded[voice.engine.rawValue] = engine.detail + ". Model fingerprint \(print)"
             Store.save(results)
         }
         try Task.checkCancellation()
@@ -720,13 +786,13 @@ final class Audition: ObservableObject {
                 player.forgetGap()
             }
             whole.append(contentsOf: made.samples)
+            Store.active?.lastSeen = Date()
             if live {
                 player.add(made.samples)
                 status = "Playing"
             }
         }
         let makeSeconds = Date().timeIntervalSince(began)
-        Store.speakingNow = isLongTest ? Store.speakingNow : nil
         if useSaved { Store.saveClip(whole, key: key) }
 
         if live {
@@ -776,6 +842,9 @@ final class Audition: ObservableObject {
                     batteryNow: device.batteryLevel, hottest: ProcessInfo.processInfo.thermalState.rawValue,
                     ending: "running"))
             Store.save(self.results)
+            Store.active = ActiveSession(
+                engine: voice.engine.title, voice: voice.id, test: "Long-talk test", plannedMinutes: minutes,
+                started: Date(), lastSeen: Date())
             self.isLongTest = true
             self.sound = .original
             let passages = Passage.all.filter { !$0.text.isEmpty }
@@ -821,11 +890,16 @@ final class Audition: ObservableObject {
         return "\(voice.name) (\(voice.engine.title))"
     }
 
+    private static func info(_ key: String) -> String {
+        Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "unknown"
+    }
+
     private static let heat = ["normal", "warm", "hot", "too hot"]
 
     func report() -> String {
         var lines = [
             "VOICE AUDITION REPORT, version 1",
+            "Build \(Self.info("CFBundleVersion")), commit \(Self.info("BuildCommit")), \(Self.info("BuildTools"))",
             "\(Self.stamp(Date())), iOS \(UIDevice.current.systemVersion)",
             "Pocket TTS: \(results.loaded["pocket"] ?? "not loaded yet")",
             "Kokoro: \(results.loaded["kokoro"] ?? "not loaded yet")",
@@ -863,8 +937,17 @@ final class Audition: ObservableObject {
                         Double(t.batteryNow) * 100, Self.heat[min(max(t.hottest, 0), 3)]))
             }
         }
-        if !results.crashes.isEmpty {
-            lines += ["", "APP CLOSED WHILE THIS WAS WORKING (a crash, or it was swiped away)"] + results.crashes
+        if !results.interrupted.isEmpty {
+            lines += [
+                "", "SESSIONS THAT DIDN'T FINISH",
+                "Cause unknown: could be a crash, iOS closing the app, or the app being swiped away.",
+            ]
+            for i in results.interrupted {
+                let planned = i.plannedMinutes.map { String(format: " (planned %.0f minutes)", $0) } ?? ""
+                let ran = String(format: "%.1f", i.lastSeen.timeIntervalSince(i.started) / 60)
+                lines.append(
+                    "\(Self.name(i.voice)), \(i.test)\(planned), started \(Self.stamp(i.started)), last seen working \(ran) minutes in")
+            }
         }
         if let problem { lines += ["", "LAST PROBLEM", problem] }
         return lines.joined(separator: "\n")
